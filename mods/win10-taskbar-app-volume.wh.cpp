@@ -2,7 +2,7 @@
 // @id              win10-taskbar-app-volume
 // @name            App Volume on Taskbar Scroll for Windows 10
 // @description     Scroll over a Windows 10 taskbar button to change that app's volume, middle-click to mute it
-// @version         1.3
+// @version         1.4
 // @author          Said Amiraslanli
 // @github          https://github.com/saidamiraslanli
 // @homepage        https://saidamiraslanli.com/
@@ -32,9 +32,18 @@ which this mod is modeled on.
   of explorer.exe, so an internet connection is needed.
 - Middle-click normally opens a new window of the app. Turn off "Middle-click to
   mute" in the settings to get that back. Shift+click opens a new window either way.
-- Only sound played through the default output device is affected.
+- A grouped button controls all its windows. By default the mod adjusts
+  active sessions on all outputs, including apps routed to a second device.
+  Turn off "All audio outputs" to use only the default device.
+- If the app is idle, you can still adjust its existing sessions. Scrolling
+  changes each level by the same step and preserves mute. The flyout shows
+  the first adjusted session. Middle-click mutes all selected sessions or
+  unmutes them if all are muted.
 - If scrolling does nothing, turn on Settings > Devices > Mouse > "Scroll
   inactive windows when I hover over them".
+
+Grouped windows and multiple audio outputs contributed by
+[HamzaETTH](https://github.com/HamzaETTH).
 */
 // ==/WindhawkModReadme==
 
@@ -43,6 +52,9 @@ which this mod is modeled on.
 - volumeStep: 2
   $name: Volume step (%)
   $description: Volume change per wheel notch, from 1 to 20
+- allOutputs: true
+  $name: All audio outputs
+  $description: Include apps playing on devices other than the default output
 - scrollAcceleration: true
   $name: Scroll acceleration
   $description: Take bigger steps while you keep scrolling
@@ -74,10 +86,12 @@ which this mod is modeled on.
 #include <algorithm>
 #include <cmath>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 struct {
     int volumeStep;
+    bool allOutputs;
     bool scrollAcceleration;
     int maxVolumeStep;
     bool middleClickToMute;
@@ -273,12 +287,12 @@ struct AppProcesses {
     std::unordered_set<DWORD> sameExe;  // Others with the same exe name.
 };
 
-AppProcesses FindAppProcesses(DWORD rootPid) {
+AppProcesses FindAppProcesses(const std::vector<DWORD>& rootPids) {
     AppProcesses result;
-    result.tree.insert(rootPid);
+    result.tree.insert(rootPids.begin(), rootPids.end());
 
     // Most apps are children of Explorer, so its tree must not be used.
-    if (rootPid == GetCurrentProcessId()) {
+    if (rootPids.size() == 1 && rootPids.front() == GetCurrentProcessId()) {
         return result;
     }
 
@@ -299,7 +313,8 @@ AppProcesses FindAppProcesses(DWORD rootPid) {
     for (bool added = true; added;) {
         added = false;
         for (const auto& p : processes) {
-            if (result.tree.count(p.th32ParentProcessID) &&
+            if (p.th32ParentProcessID != GetCurrentProcessId() &&
+                result.tree.count(p.th32ParentProcessID) &&
                 result.tree.insert(p.th32ProcessID).second) {
                 added = true;
             }
@@ -307,7 +322,9 @@ AppProcesses FindAppProcesses(DWORD rootPid) {
     }
 
     for (const auto& root : processes) {
-        if (root.th32ProcessID != rootPid) {
+        if (root.th32ProcessID == GetCurrentProcessId() ||
+            std::find(rootPids.begin(), rootPids.end(), root.th32ProcessID) ==
+                rootPids.end()) {
             continue;
         }
         for (const auto& p : processes) {
@@ -315,45 +332,41 @@ AppProcesses FindAppProcesses(DWORD rootPid) {
                 result.sameExe.insert(p.th32ProcessID);
             }
         }
-        break;
     }
 
     return result;
 }
 
 // Listing processes on every wheel notch is wasteful, so keep the last result.
-const AppProcesses& GetAppProcesses(DWORD pid) {
+const AppProcesses& GetAppProcesses(const std::vector<DWORD>& pids) {
     static AppProcesses cached;
-    static DWORD cachedPid;
+    static std::vector<DWORD> cachedPids;
     static ULONGLONG cachedAt;
 
     ULONGLONG now = GetTickCount64();
-    if (pid != cachedPid || now - cachedAt > 3000) {
-        cached = FindAppProcesses(pid);
-        cachedPid = pid;
+    if (pids != cachedPids || now - cachedAt > 3000) {
+        cached = FindAppProcesses(pids);
+        cachedPids = pids;
         cachedAt = now;
     }
     return cached;
 }
 
-std::vector<winrt::com_ptr<ISimpleAudioVolume>> GetAppVolumes(DWORD appPid) {
-    std::vector<winrt::com_ptr<ISimpleAudioVolume>> inTree, inSameExe;
+struct AppSession {
+    winrt::com_ptr<ISimpleAudioVolume> volume;
+    bool active;
+    float level;
+    BOOL muted;
+};
 
-    winrt::com_ptr<IMMDeviceEnumerator> devices;
-    winrt::com_ptr<IMMDevice> device;
+void CollectSessions(IMMDevice* device, const AppProcesses& app,
+                     std::vector<AppSession>& inTree,
+                     std::vector<AppSession>& inSameExe) {
     winrt::com_ptr<IAudioSessionManager2> manager;
     winrt::com_ptr<IAudioSessionEnumerator> sessions;
     int count = 0;
-    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
-                                  CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
-                                  devices.put_void());
-    if (SUCCEEDED(hr)) {
-        hr = devices->GetDefaultAudioEndpoint(eRender, eConsole, device.put());
-    }
-    if (SUCCEEDED(hr)) {
-        hr = device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL,
-                              nullptr, manager.put_void());
-    }
+    HRESULT hr = device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL,
+                                  nullptr, manager.put_void());
     if (SUCCEEDED(hr)) {
         hr = manager->GetSessionEnumerator(sessions.put());
     }
@@ -362,38 +375,86 @@ std::vector<winrt::com_ptr<ISimpleAudioVolume>> GetAppVolumes(DWORD appPid) {
     }
     if (FAILED(hr)) {
         Wh_Log(L"Listing audio sessions failed: %08X", hr);
-        return inTree;
+        return;
     }
-
-    const AppProcesses& app = GetAppProcesses(appPid);
 
     for (int i = 0; i < count; i++) {
         winrt::com_ptr<IAudioSessionControl> control;
         winrt::com_ptr<IAudioSessionControl2> control2;
-        winrt::com_ptr<ISimpleAudioVolume> volume;
         DWORD pid = 0;
         if (FAILED(sessions->GetSession(i, control.put())) ||
             FAILED(control->QueryInterface(__uuidof(IAudioSessionControl2),
                                            control2.put_void())) ||
             control2->IsSystemSoundsSession() == S_OK ||
-            FAILED(control2->GetProcessId(&pid)) ||
-            FAILED(control->QueryInterface(__uuidof(ISimpleAudioVolume),
-                                           volume.put_void()))) {
+            FAILED(control2->GetProcessId(&pid)) || !pid) {
             continue;
         }
 
-        if (app.tree.count(pid)) {
-            inTree.push_back(volume);
-        } else if (app.sameExe.count(pid)) {
-            inSameExe.push_back(volume);
+        bool inProcessTree = app.tree.count(pid) != 0;
+        if (!inProcessTree && !app.sameExe.count(pid)) {
+            continue;
+        }
+
+        // Take all readings before making any changes. Two sessions can
+        // share a volume control, and other sessions can have different levels.
+        AppSession session{};
+        AudioSessionState state{};
+        if (FAILED(control->GetState(&state)) ||
+            state == AudioSessionStateExpired ||
+            FAILED(control->QueryInterface(__uuidof(ISimpleAudioVolume),
+                                           session.volume.put_void())) ||
+            FAILED(session.volume->GetMasterVolume(&session.level)) ||
+            FAILED(session.volume->GetMute(&session.muted))) {
+            continue;
+        }
+
+        session.active = state == AudioSessionStateActive;
+        (inProcessTree ? inTree : inSameExe).push_back(std::move(session));
+    }
+}
+
+std::vector<AppSession> GetAppVolumes(const std::vector<DWORD>& pids) {
+    std::vector<AppSession> inTree, inSameExe;
+    winrt::com_ptr<IMMDeviceEnumerator> devices;
+    if (pids.empty() ||
+        FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
+                                CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                devices.put_void()))) {
+        return {};
+    }
+
+    const auto& app = GetAppProcesses(pids);
+    winrt::com_ptr<IMMDeviceCollection> outputs;
+    UINT count = 0;
+    if (g_settings.allOutputs &&
+        SUCCEEDED(devices->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE,
+                                              outputs.put())) &&
+        SUCCEEDED(outputs->GetCount(&count)) && count) {
+        for (UINT i = 0; i < count; ++i) {
+            winrt::com_ptr<IMMDevice> device;
+            if (SUCCEEDED(outputs->Item(i, device.put()))) {
+                CollectSessions(device.get(), app, inTree, inSameExe);
+            }
+        }
+    } else {
+        winrt::com_ptr<IMMDevice> device;
+        if (SUCCEEDED(devices->GetDefaultAudioEndpoint(eRender, eConsole,
+                                                       device.put()))) {
+            CollectSessions(device.get(), app, inTree, inSameExe);
         }
     }
 
-    return inTree.empty() ? inSameExe : inTree;
+    // Only use the same-executable fallback if the process tree had no
+    // session on any selected output. Prefer playback to idle sessions.
+    auto& found = inTree.empty() ? inSameExe : inTree;
+    if (std::any_of(found.begin(), found.end(),
+                    [](const AppSession& s) { return s.active; })) {
+        std::erase_if(found, [](const AppSession& s) { return !s.active; });
+    }
+    return std::move(found);
 }
 
-// Changes the volume, or toggles mute if volumeAdd is zero.
-void ChangeAppVolume(HWND window, float volumeAdd) {
+DWORD GetAppPid(HWND window) {
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
 
@@ -406,35 +467,47 @@ void ChangeAppVolume(HWND window, float volumeAdd) {
             GetWindowThreadProcessId(core, &pid);
         }
     }
+    return pid;
+}
 
-    auto volumes = GetAppVolumes(pid);
-    Wh_Log(L"pid=%u, sessions=%d", pid, (int)volumes.size());
-    if (volumes.empty()) {
-        ShowFlyout(window, -1, false);
+struct ButtonTarget {
+    HWND window = nullptr;  // Stable key for acceleration and flyout placement.
+    std::vector<DWORD> pids;
+};
+
+// Changes the volume, or toggles mute if volumeAdd is zero.
+void ChangeAppVolume(const ButtonTarget& target, float volumeAdd) {
+    auto sessions = GetAppVolumes(target.pids);
+    if (sessions.empty()) {
+        ShowFlyout(target.window, -1, false);
         return;
     }
 
-    // All sessions of the app follow the first one.
-    float level = 0;
-    BOOL muted = FALSE;
-    volumes[0]->GetMasterVolume(&level);
-    volumes[0]->GetMute(&muted);
-
-    if (volumeAdd != 0) {
-        level = std::clamp(level + volumeAdd, 0.0f, 1.0f);
-        muted = level < 0.005f;
-    } else {
-        muted = !muted;
-    }
-
-    for (auto& volume : volumes) {
+    bool mute = std::any_of(sessions.begin(), sessions.end(),
+                            [](const AppSession& s) { return !s.muted; });
+    int percent = -1;
+    bool muted = false;
+    for (auto& session : sessions) {
         if (volumeAdd != 0) {
-            volume->SetMasterVolume(level, nullptr);
+            session.level = std::clamp(session.level + volumeAdd, 0.0f, 1.0f);
+            if (FAILED(session.volume->SetMasterVolume(session.level, nullptr))) {
+                continue;
+            }
+        } else {
+            session.muted = mute;
+            if (FAILED(session.volume->SetMute(mute, nullptr))) {
+                continue;
+            }
         }
-        volume->SetMute(muted, nullptr);
+        if (percent < 0) {
+            percent = (int)(session.level * 100 + 0.5f);
+            muted = session.muted;
+        }
     }
 
-    ShowFlyout(window, (int)(level * 100 + 0.5f), muted);
+    if (percent >= 0) {
+        ShowFlyout(target.window, percent, muted);
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -442,6 +515,9 @@ void ChangeAppVolume(HWND window, float volumeAdd) {
 
 using CTaskBtnGroup_GetGroupType_t = int(WINAPI*)(void* pThis);
 CTaskBtnGroup_GetGroupType_t CTaskBtnGroup_GetGroupType;
+
+using CTaskBtnGroup_GetNumItems_t = int(WINAPI*)(void* pThis);
+CTaskBtnGroup_GetNumItems_t CTaskBtnGroup_GetNumItems;
 
 using CTaskBtnGroup_GetTaskItem_t = void*(WINAPI*)(void* pThis, int index);
 CTaskBtnGroup_GetTaskItem_t CTaskBtnGroup_GetTaskItem;
@@ -457,28 +533,45 @@ void* CImmersiveTaskItem_vftable;
 // the button. Nothing is really clicked.
 bool g_probing;
 bool g_probeHit;
-HWND g_probeWindow;
+ButtonTarget g_probeTarget;
 // If the taskbar handles the click later, _HandleClick finishes the job.
 ULONGLONG g_lateProbeUntil;
 int g_lateProbeDelta;
 
-// Returns null for a pinned app that isn't running.
-HWND GetButtonWindow(void* taskBtnGroup, int taskItemIndex) {
-    // 1 - single window, 2 - pinned item, 3 - combined windows.
+// A pinned app that isn't running has no target. A combined button can
+// contain several processes, and Item 0 isn't necessarily playing audio.
+ButtonTarget GetButtonTarget(void* taskBtnGroup, int taskItemIndex) {
+    ButtonTarget target;
     int groupType = CTaskBtnGroup_GetGroupType(taskBtnGroup);
     if (groupType != 1 && groupType != 3) {
-        return nullptr;
+        return target;
     }
 
-    void* taskItem = CTaskBtnGroup_GetTaskItem(
-        taskBtnGroup, groupType == 3 ? 0 : std::max<int>(taskItemIndex, 0));
-    if (!taskItem) {
-        return nullptr;
+    int first = groupType == 3 ? 0 : std::max<int>(taskItemIndex, 0);
+    int count = groupType == 3 && CTaskBtnGroup_GetNumItems
+                    ? CTaskBtnGroup_GetNumItems(taskBtnGroup)
+                    : 1;
+    for (int i = 0; i < count; ++i) {
+        void* item = CTaskBtnGroup_GetTaskItem(taskBtnGroup, first + i);
+        if (!item) {
+            continue;
+        }
+        HWND window = *(void**)item == CImmersiveTaskItem_vftable
+                          ? CImmersiveTaskItem_GetWindow(item)
+                          : CWindowTaskItem_GetWindow(item);
+        DWORD pid = window ? GetAppPid(window) : 0;
+        if (!pid) {
+            continue;
+        }
+        if (!target.window) {
+            target.window = window;
+        }
+        if (std::find(target.pids.begin(), target.pids.end(), pid) ==
+            target.pids.end()) {
+            target.pids.push_back(pid);
+        }
     }
-
-    return *(void**)taskItem == CImmersiveTaskItem_vftable
-               ? CImmersiveTaskItem_GetWindow(taskItem)
-               : CWindowTaskItem_GetWindow(taskItem);
+    return target;
 }
 
 // The first notches use the plain step for precision, then each one is 25%
@@ -506,11 +599,11 @@ float GetScrollAcceleration(HWND window, float notches) {
     return std::clamp(std::pow(1.25f, std::abs(streak) - 4), 1.0f, limit);
 }
 
-void ScrollVolume(HWND window, int delta) {
-    if (window && delta) {
+void ScrollVolume(const ButtonTarget& target, int delta) {
+    if (target.window && delta) {
         float notches = delta / (float)WHEEL_DELTA;
-        ChangeAppVolume(window, g_settings.volumeStep / 100.0f * notches *
-                                    GetScrollAcceleration(window, notches));
+        ChangeAppVolume(target, g_settings.volumeStep / 100.0f * notches *
+                                    GetScrollAcceleration(target.window, notches));
     }
 }
 
@@ -529,7 +622,7 @@ void WINAPI CTaskListWnd__HandleClick_Hook(void* pThis,
                                            int param5) {
     if (g_probing) {
         g_probeHit = true;
-        g_probeWindow = GetButtonWindow(taskBtnGroup, taskItemIndex);
+        g_probeTarget = GetButtonTarget(taskBtnGroup, taskItemIndex);
         return;
     }
 
@@ -537,15 +630,16 @@ void WINAPI CTaskListWnd__HandleClick_Hook(void* pThis,
         Wh_Log(L"Late probe");
         int delta = g_lateProbeDelta;
         g_lateProbeDelta = 0;
-        ScrollVolume(GetButtonWindow(taskBtnGroup, taskItemIndex), delta);
+        ScrollVolume(GetButtonTarget(taskBtnGroup, taskItemIndex), delta);
         return;
     }
 
     // Action 3 opens a new window: middle-click or Shift+click.
     if (g_settings.middleClickToMute && clickAction == 3 &&
         GetKeyState(VK_SHIFT) >= 0) {
-        if (HWND window = GetButtonWindow(taskBtnGroup, taskItemIndex)) {
-            ChangeAppVolume(window, 0);
+        auto target = GetButtonTarget(taskBtnGroup, taskItemIndex);
+        if (target.window) {
+            ChangeAppVolume(target, 0);
             return;
         }
     }
@@ -560,7 +654,7 @@ CTaskListWnd_v_WndProc_t CTaskListWnd_v_WndProc_Original;
 
 bool Probe(void* pThis, HWND hWnd, LPARAM clientPos, bool leftButton) {
     g_probeHit = false;
-    g_probeWindow = nullptr;
+    g_probeTarget = {};
     g_probing = true;
     CTaskListWnd_v_WndProc_Original(
         pThis, hWnd, leftButton ? WM_LBUTTONDOWN : WM_MBUTTONDOWN,
@@ -590,10 +684,10 @@ LRESULT WINAPI CTaskListWnd_v_WndProc_Hook(void* pThis,
     static bool middleWorks;
     if (Probe(pThis, hWnd, clientPos, false)) {
         middleWorks = true;
-        ScrollVolume(g_probeWindow, delta);
+        ScrollVolume(g_probeTarget, delta);
     } else if (!middleWorks) {
         if (Probe(pThis, hWnd, clientPos, true)) {
-            ScrollVolume(g_probeWindow, delta);
+            ScrollVolume(g_probeTarget, delta);
         } else {
             Wh_Log(L"No button at %d,%d", pt.x, pt.y);
             g_lateProbeDelta = delta;
@@ -608,6 +702,7 @@ LRESULT WINAPI CTaskListWnd_v_WndProc_Hook(void* pThis,
 
 void LoadSettings() {
     g_settings.volumeStep = std::clamp(Wh_GetIntSetting(L"volumeStep"), 1, 20);
+    g_settings.allOutputs = Wh_GetIntSetting(L"allOutputs");
     g_settings.scrollAcceleration = Wh_GetIntSetting(L"scrollAcceleration");
     g_settings.maxVolumeStep =
         std::clamp(Wh_GetIntSetting(L"maxVolumeStep"), 1, 50);
@@ -624,6 +719,12 @@ BOOL Wh_ModInit() {
         {
             {LR"(public: virtual enum eTBGROUPTYPE __cdecl CTaskBtnGroup::GetGroupType(void))"},
             &CTaskBtnGroup_GetGroupType,
+        },
+        {
+            {LR"(public: virtual int __cdecl CTaskBtnGroup::GetNumItems(void))"},
+            &CTaskBtnGroup_GetNumItems,
+            nullptr,
+            true,  // Fall back to the first item if the symbol is unavailable.
         },
         {
             {LR"(public: virtual struct ITaskItem * __cdecl CTaskBtnGroup::GetTaskItem(int))"},
